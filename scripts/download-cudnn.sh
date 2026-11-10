@@ -4,7 +4,9 @@
 # pinned builds from NVIDIA's public cudnn redist repository — no
 # authentication required. CUDA 12/13 use cuDNN 9.25.0.15; CUDA 11 (X86_64 and
 # WINDOWS only) uses cuDNN 8.9.7.29, the last cuDNN release with a CUDA 11
-# build at all.
+# build at all. Exception: X86_64 CUDA 12 also uses cuDNN 8.9.7.29, because its
+# ORT build links libcudnn.so.8 (a cuDNN 9 bundle fails with "libcudnn.so.8:
+# cannot open shared object file").
 #
 # Usage:
 #   bash download-cudnn.sh <PLATFORM> <cuda_version> [--output <dir>]
@@ -46,7 +48,7 @@ fi
 BASE_URL="https://developer.download.nvidia.com/compute/cudnn/redist/cudnn"
 case "${PLATFORM}:${CUDA_VERSION}" in
     "X86_64:11")       url="${BASE_URL}/linux-x86_64/cudnn-linux-x86_64-8.9.7.29_cuda11-archive.tar.xz" ;;
-    "X86_64:12")       url="${BASE_URL}/linux-x86_64/cudnn-linux-x86_64-9.25.0.15_cuda12-archive.tar.xz" ;;
+    "X86_64:12")       url="${BASE_URL}/linux-x86_64/cudnn-linux-x86_64-8.9.7.29_cuda12-archive.tar.xz" ;;
     "X86_64:13")       url="${BASE_URL}/linux-x86_64/cudnn-linux-x86_64-9.25.0.15_cuda13-archive.tar.xz" ;;
     "AARCH64_SBSA:12") url="${BASE_URL}/linux-sbsa/cudnn-linux-sbsa-9.25.0.15_cuda12-archive.tar.xz" ;;
     "AARCH64_SBSA:13") url="${BASE_URL}/linux-sbsa/cudnn-linux-sbsa-9.25.0.15_cuda13-archive.tar.xz" ;;
