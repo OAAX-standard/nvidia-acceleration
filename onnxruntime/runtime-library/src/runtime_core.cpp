@@ -126,6 +126,16 @@ static constexpr auto STOP_TIMEOUT = chrono::seconds(5);
 // thread still uses its session and ModelState, so they must stay alive.
 static vector<ModelState *> &abandoned_models = *new vector<ModelState *>();
 
+// Free the abandoned models whose thread has meanwhile finished.
+static void reap_abandoned_models() {
+    for (auto it = abandoned_models.begin(); it != abandoned_models.end();) {
+        if (!(*it)->finished) { ++it; continue; }
+        for (auto n : (*it)->output_names) free(n);
+        delete *it;
+        it = abandoned_models.erase(it);
+    }
+}
+
 static void stop_and_clear_models() {
     for (auto &ms : model_states) {
         ms->stop = true;
@@ -412,6 +422,15 @@ extern "C" RuntimeStatus runtime_load_models(int num_models, const ModelConfig *
     stop_and_clear_models();
     drain_output_queue();
 
+    // Creating a session while an abandoned inference still occupies the device
+    // blocks until that inference ends (measured: ~45 s behind a 40 s GPU job).
+    // Fail fast instead; the host can retry once the device is free.
+    reap_abandoned_models();
+    if (!abandoned_models.empty()) {
+        set_error("Cannot load models: an earlier inference is still running and could not be stopped");
+        return RUNTIME_STATUS_ERROR;
+    }
+
     logger->debug("runtime_load_models: num_models={}", num_models);
     try {
         for (int i = 0; i < num_models; ++i) {
@@ -636,6 +655,7 @@ extern "C" RuntimeStatus runtime_cleanup(void)
     if (logger) logger->debug("runtime_cleanup: releasing ORT state");
     // An abandoned inference thread still runs on this env and these options:
     // leak them rather than free them under it.
+    reap_abandoned_models();
     if (!abandoned_models.empty()) {
         (void)session_options.release();
         (void)env.release();
