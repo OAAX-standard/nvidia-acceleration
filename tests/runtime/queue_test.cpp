@@ -2,11 +2,15 @@
  * Queue / validation regression test for the NVIDIA ONNX Runtime OAAX runtime
  * (AIMP-1584 and the findings of its adversarial review).
  *
- * Usage: ./queue_test data/relu_1x4.onnx     (float input "x" [1,4] -> "y")
+ * Usage: ./queue_test data/relu_1x4.onnx [data/loop_x.onnx]
+ *   relu_1x4.onnx: float input "x" [1,4] -> "y".
+ *   loop_x.onnx (optional): same signature, but a request with x[0]=1e18 runs
+ *   practically forever; used to check that a stuck request cannot wedge the runtime.
  *
  * Covers: more than 32 producer threads (live and short-lived), rejection of
  * malformed requests at enqueue, backpressure instead of silent loss, a blocked
- * retrieve waking on cleanup, and enqueue racing a model reload.
+ * retrieve waking on cleanup, enqueue racing a model reload, and cleanup/reload
+ * returning while one request never finishes.
  */
 #include <atomic>
 #include <chrono>
@@ -27,6 +31,7 @@ using ms = chrono::milliseconds;
 #define ASSERT(cond, msg) do { if (!(cond)) FAIL(msg); } while (0)
 
 static const char *g_model;
+static const char *g_loop_model;   // optional: x[1,4] -> y, runs int(max(x)) loop iterations
 
 // A request for the relu model. Owned by the caller until accepted.
 static Tensors *make_input(int id, TensorElementType type = DATA_TYPE_FLOAT, int rank = 2,
@@ -130,6 +135,7 @@ int main(int argc, char **argv)
 {
     ASSERT(argc > 1, "usage: queue_test <relu_1x4.onnx>");
     g_model = argv[1];
+    g_loop_model = argc > 2 ? argv[2] : nullptr;
     cout << "=== NVIDIA OAAX v2 Runtime Queue Test ===" << endl;
     ASSERT(start(), "init + load_models failed");
 
@@ -190,7 +196,7 @@ int main(int argc, char **argv)
         PASS("12 malformed shapes rejected, no crash, nothing in flight");
     }
 
-    cout << "\n[4] a host that does not retrieve gets backpressure, not silent loss" << endl;
+    cout << "\n[4] a host that does not retrieve loses old results but the runtime never blocks" << endl;
     {
         int ok = 0, rejected = 0;
         for (int i = 0; i < 3000; ++i) {
@@ -202,14 +208,20 @@ int main(int argc, char **argv)
         this_thread::sleep_for(ms(500));
         const char *info = runtime_get_info();
         cout << "  accepted " << ok << ", rejected " << rejected << ", info " << (info ? info : "null") << endl;
-        ASSERT(rejected > 0, "nothing was rejected although nothing was retrieved");
+        ASSERT(ok > 1024, "the flood did not exceed the output queue capacity");
         multiset<int> ids;
         int got = drain(&ids, 500);
-        ASSERT(got == ok, "an accepted request was lost");
-        ASSERT(set<int>(ids.begin(), ids.end()).size() == ids.size(), "an accepted request was answered twice");
+        cout << "  retrieved " << got << " of " << ok << " accepted (the rest dropped, oldest first)" << endl;
+        ASSERT(got > 0 && got <= 1024, "retrievable results should be the newest <= 1024");
+        ASSERT(set<int>(ids.begin(), ids.end()).size() == ids.size(), "a request was answered twice");
         info = runtime_get_info();
         ASSERT(info && strstr(info, "\"requests_in_flight\":0"), "requests_in_flight is not 0 when idle");
-        PASS("every accepted request answered once; in flight back to 0");
+        // The flood must not have wedged anything: a new request is answered.
+        Tensors *t = make_input(99999);
+        ASSERT(runtime_enqueue_input(0, t) == RUNTIME_STATUS_SUCCESS, "enqueue refused after the flood was drained");
+        multiset<int> after;
+        ASSERT(drain(&after, 1000) == 1 && after.count(99999) == 1, "a request after the flood was not answered");
+        PASS("old results dropped, nothing double-answered, runtime still serving, in flight back to 0");
     }
 
     cout << "\n[5] a blocked retrieve_output(-1) wakes when cleanup runs" << endl;
@@ -241,6 +253,43 @@ int main(int argc, char **argv)
         stop = true;
         producer.join();
         PASS("20 reloads under load");
+    }
+
+    if (g_loop_model) {
+        cout << "\n[7] one request that never finishes must not wedge cleanup / reload" << endl;
+        runtime_cleanup();
+        ModelConfig mcs[2] = {};
+        mcs[0].file_path = g_loop_model;
+        mcs[1].file_path = g_model;
+        const char *keys[] = {"log_level"}, *values[] = {"4"};
+        Config cfg{1, keys, values};
+        ASSERT(runtime_init(cfg) == RUNTIME_STATUS_SUCCESS, "init failed");
+        ASSERT(runtime_load_models(2, mcs) == RUNTIME_STATUS_SUCCESS, "load of the 2 models failed");
+        Tensors *poison = make_input(1);
+        ((float *)poison->tensors[0].data)[0] = 1e18f;
+        ASSERT(runtime_enqueue_input(0, poison) == RUNTIME_STATUS_SUCCESS, "poison request refused");
+        this_thread::sleep_for(ms(300));
+        // The other model keeps answering while model 0 is stuck.
+        Tensors *good = make_input(2);
+        ASSERT(runtime_enqueue_input(1, good) == RUNTIME_STATUS_SUCCESS, "healthy model refused a request");
+        multiset<int> ids;
+        ASSERT(drain(&ids, 1000) == 1, "healthy model did not answer while another model is stuck");
+        // Reload must return in bounded time, and the runtime must serve afterwards.
+        auto t0 = chrono::steady_clock::now();
+        ModelConfig only_relu{};
+        only_relu.file_path = g_model;
+        ASSERT(runtime_load_models(1, &only_relu) == RUNTIME_STATUS_SUCCESS, "reload failed");
+        auto took = chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now() - t0).count();
+        cout << "  reload with a stuck request took " << took << " s" << endl;
+        ASSERT(took < 15, "reload blocked on the stuck request");
+        Tensors *after = make_input(3);
+        ASSERT(runtime_enqueue_input(0, after) == RUNTIME_STATUS_SUCCESS, "enqueue refused after reload");
+        multiset<int> ids2;
+        ASSERT(drain(&ids2, 1000) == 1, "no answer after reload");
+        t0 = chrono::steady_clock::now();
+        ASSERT(runtime_cleanup() == RUNTIME_STATUS_SUCCESS, "cleanup failed");
+        ASSERT(chrono::steady_clock::now() - t0 < chrono::seconds(15), "cleanup blocked");
+        PASS("healthy model served, reload and cleanup returned");
     }
 
     runtime_cleanup();

@@ -15,8 +15,9 @@
 // rejects everything forever (AIMP-1584). Here the capacity is a plain count,
 // independent of which thread pushes.
 //
-// Blocking calls wait in short slices and re-check a caller-supplied
-// predicate, so "stop" / "cleanup" flags need no extra synchronisation.
+// pop_wait waits in short slices and re-checks a caller-supplied predicate, so
+// "stop" / "cleanup" flags need no extra synchronisation. Nothing on the push
+// side ever blocks: one model's backlog must not stall another model.
 template <class T>
 class BoundedQueue {
 public:
@@ -33,18 +34,21 @@ public:
         return true;
     }
 
-    // Wait for room. False if `abort()` became true first (v is left untouched).
-    template <class Abort>
-    bool push_wait(T &v, Abort abort) {
-        std::unique_lock<std::mutex> l(m_);
-        while (q_.size() >= capacity_) {
-            if (abort()) return false;
-            not_full_.wait_for(l, kSlice);
+    // Never blocks: when full, the oldest item is evicted into `evicted` and
+    // true is returned (the caller must release it).
+    bool push_drop_oldest(T v, T &evicted) {
+        bool dropped = false;
+        {
+            std::lock_guard<std::mutex> l(m_);
+            if (q_.size() >= capacity_) {
+                evicted = std::move(q_.front());
+                q_.pop_front();
+                dropped = true;
+            }
+            q_.push_back(std::move(v));
         }
-        q_.push_back(std::move(v));
-        l.unlock();
         not_empty_.notify_one();
-        return true;
+        return dropped;
     }
 
     bool try_pop(T &v) {
@@ -54,7 +58,6 @@ public:
             v = std::move(q_.front());
             q_.pop_front();
         }
-        not_full_.notify_one();
         return true;
     }
 
@@ -76,7 +79,6 @@ public:
         v = std::move(q_.front());
         q_.pop_front();
         l.unlock();
-        not_full_.notify_one();
         return true;
     }
 
@@ -95,7 +97,7 @@ public:
 private:
     static constexpr std::chrono::milliseconds kSlice{20};
     std::mutex m_;
-    std::condition_variable not_empty_, not_full_;
+    std::condition_variable not_empty_;
     std::deque<T> q_;
     size_t capacity_;
 };

@@ -59,8 +59,10 @@ struct ModelState {
     vector<char *> output_names;
     vector<InputSpec> inputs;
     BoundedQueue<Tensors *> input_queue{QUEUE_CAPACITY};
+    Ort::RunOptions run_options;        // SetTerminate() aborts a running inference on stop
     thread inference_thread;
     atomic<bool> stop{false};
+    atomic<bool> finished{false};       // the thread function returned
     int model_id;
 };
 
@@ -114,19 +116,41 @@ static string current_exception_message() {
     catch (...) { return "unknown exception"; }
 }
 
+// How long stop/cleanup/reload wait for an inference thread that is still
+// inside Session::Run. A request that never returns (a bad input, a hung GPU
+// kernel) must not make the lifecycle calls hang, and with them every other
+// model: after this the thread is abandoned (see below).
+static constexpr auto STOP_TIMEOUT = chrono::seconds(5);
+
+// Models whose inference thread would not stop. Deliberately leaked: the stuck
+// thread still uses its session and ModelState, so they must stay alive.
+static vector<ModelState *> &abandoned_models = *new vector<ModelState *>();
+
 static void stop_and_clear_models() {
     for (auto &ms : model_states) {
         ms->stop = true;
-        if (ms->inference_thread.joinable()) ms->inference_thread.join();
+        ms->run_options.SetTerminate();
+    }
+    auto deadline = chrono::steady_clock::now() + STOP_TIMEOUT;
+    for (auto &ms : model_states) {
+        while (!ms->finished && chrono::steady_clock::now() < deadline)
+            this_thread::sleep_for(chrono::milliseconds(5));
+        ms->input_queue.drain([](Tensors *t) { deep_free_tensors(t); requests_in_flight--; });
+        if (!ms->finished) {
+            if (logger) logger->error("Model {}: inference did not stop within {} s, abandoning it",
+                                      ms->model_id, STOP_TIMEOUT.count());
+            ms->inference_thread.detach();
+            abandoned_models.push_back(ms.release());
+            continue;
+        }
+        ms->inference_thread.join();
         for (auto n : ms->output_names) free(n);
-        ms->input_queue.drain([](Tensors *t) { deep_free_tensors(t); });
     }
     model_states.clear();
 }
 
 static void drain_output_queue() {
-    output_queue.drain([](OutputItem &item) { deep_free_tensors(item.tensors); });
-    requests_in_flight = 0;
+    output_queue.drain([](OutputItem &item) { deep_free_tensors(item.tensors); requests_in_flight--; });
 }
 
 // Allocation-safe output builder: everything is zeroed first, so on any throw
@@ -169,7 +193,7 @@ static Tensors *build_output(ModelState *ms, int id, vector<Ort::Value> &ort_out
     return out;
 }
 
-static void inference_thread_func(ModelState *ms)
+static void inference_loop(ModelState *ms)
 {
     auto stopped = [ms] { return ms->stop.load(); };
     while (!ms->stop) {
@@ -199,9 +223,13 @@ static void inference_thread_func(ModelState *ms)
             int req_id = input->id;
 
             auto ort_outputs = ms->session->Run(
-                Ort::RunOptions{nullptr},
+                ms->run_options,
                 input_names.data(), ort_inputs.data(), ort_inputs.size(),
                 ms->output_names.data(), ms->output_names.size());
+
+            // Stopped meanwhile (this thread may even have been abandoned and the
+            // runtime cleaned up): touch nothing shared, just unwind.
+            if (ms->stop) throw runtime_error("stopping");
 
             deep_free_tensors(input);
             input = nullptr;
@@ -212,25 +240,37 @@ static void inference_thread_func(ModelState *ms)
                 chrono::steady_clock::now() - t_start).count() / 1000.0;
             logger->debug("Model {}: inference id={} done in {:.2f}ms", ms->model_id, req_id, elapsed_ms);
 
-            // Wait for room instead of dropping: a host that retrieves slowly
-            // gets backpressure (the input queue fills and enqueue says so)
-            // rather than silently losing results.
-            OutputItem item{ms->model_id, out};
-            if (output_queue.push_wait(item, stopped)) {
-                out = nullptr;                      // owned by the queue now
-            } else {
-                logger->error("Dropped output id={}: runtime stopping", req_id);
+            if (ms->stop) {                         // stopping: nobody will retrieve this
                 requests_in_flight--;
+            } else {
+                // Never block here: a host that retrieves slowly (or not at all
+                // for one model) loses its oldest results instead of stalling
+                // this model's thread, and with it the other models and the
+                // lifecycle calls.
+                OutputItem item{ms->model_id, out}, evicted{0, nullptr};
+                bool dropped = output_queue.push_drop_oldest(item, evicted);
+                out = nullptr;                      // owned by the queue now
+                if (dropped) {
+                    deep_free_tensors(evicted.tensors);
+                    requests_in_flight--;
+                    logger->warn("Output queue full: dropped the oldest result (outputs are not being retrieved)");
+                }
             }
         } catch (...) {
             // The 2.0 API cannot report a per-request failure: the request is
             // lost, but must not leak or stay counted as in flight.
             requests_in_flight--;
-            logger->error("Inference error: {}", current_exception_message());
+            if (!ms->stop) logger->error("Inference error: {}", current_exception_message());
         }
         if (input) deep_free_tensors(input);
         if (out) deep_free_tensors(out);
     }
+}
+
+static void inference_thread_func(ModelState *ms)
+{
+    inference_loop(ms);
+    ms->finished = true;     // last statement: ms may be freed right after
 }
 
 extern "C" RuntimeStatus runtime_init(Config config)
@@ -594,6 +634,12 @@ extern "C" RuntimeStatus runtime_cleanup(void)
     // leaving initialized=true would block re-init forever, and a leftover
     // Ort::Env crashes the host during static destruction at process exit.
     if (logger) logger->debug("runtime_cleanup: releasing ORT state");
+    // An abandoned inference thread still runs on this env and these options:
+    // leak them rather than free them under it.
+    if (!abandoned_models.empty()) {
+        (void)session_options.release();
+        (void)env.release();
+    }
     session_options.reset();
     env.reset();
     num_threads = 4;
