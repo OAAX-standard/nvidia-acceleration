@@ -17,7 +17,6 @@
 extern "C" {
 #include "lib_loader.h"
 }
-#include "concurrentqueue.h"
 
 #include <spdlog/async.h>
 #include <spdlog/sinks/rotating_file_sink.h>
@@ -36,13 +35,6 @@ void deep_free_tensors(Tensors *t)
     }
     free(t->tensors);
     free(t);
-}
-
-void free_queue(moodycamel::ConcurrentQueue<Tensors *> &queue)
-{
-    Tensors *t;
-    while (queue.try_dequeue(t))
-        deep_free_tensors(t);
 }
 
 vector<char *> get_output_names(Ort::Session &session)

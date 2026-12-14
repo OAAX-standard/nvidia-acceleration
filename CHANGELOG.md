@@ -4,6 +4,14 @@ All notable changes to this project are documented here. Versions are listed new
 
 ---
 
+## Unreleased
+
+### Fixed
+- ORT runtime: input and output queues are now bounded mutex queues instead of `moodycamel::ConcurrentQueue::try_enqueue`. That queue cannot allocate and pins one 32-slot block per producer thread; on aarch64 the pinned blocks of dead threads are never recycled, so after about 32 distinct producer threads every `runtime_enqueue_input` failed for good ("Failed to enqueue input tensors", zero throughput, idle GPU)
+- ORT runtime: `runtime_enqueue_input` validates the request (tensor count, name, data type, rank, shape, buffer size) against the model's inputs and rejects a bad one with `INVALID_TENSOR` / `TENSOR_SHAPE_MISMATCH` / `TENSOR_TYPE_MISMATCH`. Before, a bad request was accepted and lost, and null `shape` / `data` / `tensors` crashed the host
+- ORT runtime: a slow host no longer loses results. A full output queue blocks the inference thread, the input queue then fills, and `runtime_enqueue_input` returns an error that stays the caller's
+- ORT runtime: `requests_in_flight` in `runtime_get_info` counts accepted and not yet retrieved requests; a blocked `runtime_retrieve_output(-1)` wakes on `runtime_cleanup`; `runtime_enqueue_input` no longer races `runtime_load_models` (use-after-free) and returns `MODEL_NOT_LOADED` while models reload; `runtime_get_error` no longer races on the error string; an output with an unmappable type no longer leaks
+
 ## 2.0.1 — 2026-11-22
 
 ### Fixed

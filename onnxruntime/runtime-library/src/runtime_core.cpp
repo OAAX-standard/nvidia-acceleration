@@ -1,7 +1,12 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <map>
+#include <new>
+#include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -12,9 +17,9 @@
 #endif
 
 #include <onnxruntime_cxx_api.h>
-#include "concurrentqueue.h"
 #include <spdlog/spdlog.h>
 
+#include "bounded_queue.hpp"
 #include "runtime_core.hpp"
 #include "runtime_utils.hpp"
 
@@ -27,18 +32,33 @@ using namespace std;
 // down, or with inference threads still running — crashes or deadlocks the
 // HOST process whenever it exits without calling runtime_cleanup().
 // runtime_cleanup() still releases everything explicitly.
-static bool initialized = false;
-static string &last_error_msg = *new string();
+static atomic<bool> initialized{false};
+static mutex &error_mutex = *new mutex();
+static string &last_error_msg = *new string();   // guarded by error_mutex
+
+// Capacity of each queue. The host caps its in-flight requests far below this
+// (typically around 100); a full input queue means the host is not retrieving.
+static constexpr size_t QUEUE_CAPACITY = 1024;
 
 // ORT globals
 static unique_ptr<Ort::Env> &env = *new unique_ptr<Ort::Env>();
 static unique_ptr<Ort::SessionOptions> &session_options = *new unique_ptr<Ort::SessionOptions>();
 
 // Per-model state
+// What the model expects for one input; enqueue validates against it so a bad
+// request is rejected to the caller instead of failing (and vanishing) later
+// inside the inference thread.
+struct InputSpec {
+    string name;
+    TensorElementType type;
+    vector<int64_t> shape;   // -1 = dynamic dimension
+};
+
 struct ModelState {
     unique_ptr<Ort::Session> session;
     vector<char *> output_names;
-    moodycamel::ConcurrentQueue<Tensors *> input_queue;
+    vector<InputSpec> inputs;
+    BoundedQueue<Tensors *> input_queue{QUEUE_CAPACITY};
     thread inference_thread;
     atomic<bool> stop{false};
     int model_id;
@@ -46,8 +66,14 @@ struct ModelState {
 
 struct OutputItem { int model_id; Tensors *tensors; };
 
+// model_states is replaced by runtime_load_models / runtime_cleanup (unique
+// lock) while runtime_enqueue_input reads it (shared lock).
+static shared_mutex &models_mutex = *new shared_mutex();
 static vector<unique_ptr<ModelState>> &model_states = *new vector<unique_ptr<ModelState>>();
-static moodycamel::ConcurrentQueue<OutputItem> &output_queue = *new moodycamel::ConcurrentQueue<OutputItem>();
+static BoundedQueue<OutputItem> &output_queue = *new BoundedQueue<OutputItem>(QUEUE_CAPACITY);
+
+// Requests accepted by enqueue and not yet retrieved (or dropped).
+static atomic<int> requests_in_flight{0};
 
 // Config
 static int log_level = spdlog::level::info;
@@ -74,7 +100,10 @@ static string perf_mode_val;
 static shared_ptr<spdlog::logger> &logger = *new shared_ptr<spdlog::logger>();
 
 static void set_error(const string &msg) {
-    last_error_msg = msg;
+    {
+        lock_guard<mutex> l(error_mutex);
+        last_error_msg = msg;
+    }
     if (logger) logger->error("{}", msg);
 }
 
@@ -90,26 +119,65 @@ static void stop_and_clear_models() {
         ms->stop = true;
         if (ms->inference_thread.joinable()) ms->inference_thread.join();
         for (auto n : ms->output_names) free(n);
-        free_queue(ms->input_queue);
+        ms->input_queue.drain([](Tensors *t) { deep_free_tensors(t); });
     }
     model_states.clear();
 }
 
 static void drain_output_queue() {
-    OutputItem item;
-    while (output_queue.try_dequeue(item)) deep_free_tensors(item.tensors);
+    output_queue.drain([](OutputItem &item) { deep_free_tensors(item.tensors); });
+    requests_in_flight = 0;
+}
+
+// Allocation-safe output builder: everything is zeroed first, so on any throw
+// the caller can deep_free_tensors() the partly built result without leaking.
+static Tensors *build_output(ModelState *ms, int id, vector<Ort::Value> &ort_outputs)
+{
+    size_t n = ort_outputs.size();
+    Tensors *out = (Tensors *)calloc(1, sizeof(Tensors));
+    if (!out) throw bad_alloc();
+    out->id = id;
+    out->tensors = (TensorDescriptor *)calloc(n ? n : 1, sizeof(TensorDescriptor));
+    if (!out->tensors) { free(out); throw bad_alloc(); }
+    out->num_tensors = (int)n;
+    try {
+        for (size_t i = 0; i < n; ++i) {
+            TensorDescriptor &td = out->tensors[i];
+            size_t name_len = strlen(ms->output_names[i]);
+            td.name = (char *)malloc(name_len + 1);
+            if (!td.name) throw bad_alloc();
+            memcpy(td.name, ms->output_names[i], name_len + 1);
+
+            auto info = ort_outputs[i].GetTensorTypeAndShapeInfo();
+            auto shape = info.GetShape();
+            td.shape = (int *)malloc((shape.size() ? shape.size() : 1) * sizeof(int));
+            if (!td.shape) throw bad_alloc();
+            td.rank = (int)shape.size();
+            for (int j = 0; j < td.rank; ++j)
+                td.shape[j] = (int)shape[j];
+
+            td.data_type = map_to_tensors_struct_type(info.GetElementType());
+            td.data_size = info.GetElementCount() * (size_t)get_element_byte_size(td.data_type);
+            td.data = malloc(td.data_size ? td.data_size : 1);
+            if (!td.data) throw bad_alloc();
+            memcpy(td.data, ort_outputs[i].GetTensorMutableData<void>(), td.data_size);
+        }
+    } catch (...) {
+        deep_free_tensors(out);
+        throw;
+    }
+    return out;
 }
 
 static void inference_thread_func(ModelState *ms)
 {
+    auto stopped = [ms] { return ms->stop.load(); };
     while (!ms->stop) {
         Tensors *input = nullptr;
-        if (!ms->input_queue.try_dequeue(input)) {
-            this_thread::sleep_for(chrono::milliseconds(5));
-            continue;
-        }
+        if (!ms->input_queue.pop_wait(input, 100, stopped)) continue;
         logger->debug("Model {}: dequeued input id={}", ms->model_id, input->id);
         auto t_start = chrono::steady_clock::now();
+        Tensors *out = nullptr;
 
         try {
             vector<string> input_name_strs;
@@ -138,44 +206,30 @@ static void inference_thread_func(ModelState *ms)
             deep_free_tensors(input);
             input = nullptr;
 
-            size_t n = ort_outputs.size();
-            Tensors *out = (Tensors *)malloc(sizeof(Tensors));
-            out->id = req_id;
-            out->num_tensors = (int)n;
-            out->tensors = (TensorDescriptor *)malloc(n * sizeof(TensorDescriptor));
-
-            for (size_t i = 0; i < n; ++i) {
-                TensorDescriptor &td = out->tensors[i];
-                size_t name_len = strlen(ms->output_names[i]);
-                td.name = (char *)malloc(name_len + 1);
-                memcpy(td.name, ms->output_names[i], name_len + 1);
-
-                auto info = ort_outputs[i].GetTensorTypeAndShapeInfo();
-                auto shape = info.GetShape();
-                td.rank = (int)shape.size();
-                td.shape = (int *)malloc(td.rank * sizeof(int));
-                for (int j = 0; j < td.rank; ++j)
-                    td.shape[j] = (int)shape[j];
-
-                td.data_type = map_to_tensors_struct_type(info.GetElementType());
-                size_t elem_count = info.GetElementCount();
-                td.data_size = elem_count * (size_t)get_element_byte_size(td.data_type);
-                td.data = malloc(td.data_size);
-                memcpy(td.data, ort_outputs[i].GetTensorMutableData<void>(), td.data_size);
-            }
+            out = build_output(ms, req_id, ort_outputs);
 
             auto elapsed_ms = chrono::duration_cast<chrono::microseconds>(
                 chrono::steady_clock::now() - t_start).count() / 1000.0;
             logger->debug("Model {}: inference id={} done in {:.2f}ms", ms->model_id, req_id, elapsed_ms);
 
-            if (!output_queue.try_enqueue({ms->model_id, out})) {
-                logger->error("Failed to enqueue output");
-                deep_free_tensors(out);
+            // Wait for room instead of dropping: a host that retrieves slowly
+            // gets backpressure (the input queue fills and enqueue says so)
+            // rather than silently losing results.
+            OutputItem item{ms->model_id, out};
+            if (output_queue.push_wait(item, stopped)) {
+                out = nullptr;                      // owned by the queue now
+            } else {
+                logger->error("Dropped output id={}: runtime stopping", req_id);
+                requests_in_flight--;
             }
         } catch (...) {
-            if (input) deep_free_tensors(input);
+            // The 2.0 API cannot report a per-request failure: the request is
+            // lost, but must not leak or stay counted as in flight.
+            requests_in_flight--;
             logger->error("Inference error: {}", current_exception_message());
         }
+        if (input) deep_free_tensors(input);
+        if (out) deep_free_tensors(out);
     }
 }
 
@@ -314,6 +368,7 @@ extern "C" RuntimeStatus runtime_load_models(int num_models, const ModelConfig *
     if (!initialized) return RUNTIME_STATUS_NOT_INITIALIZED;
     if (num_models <= 0 || !model_configs) return RUNTIME_STATUS_INVALID_ARGUMENT;
 
+    unique_lock<shared_mutex> models_lock(models_mutex);
     stop_and_clear_models();
     drain_output_queue();
 
@@ -375,6 +430,9 @@ extern "C" RuntimeStatus runtime_load_models(int num_models, const ModelConfig *
                     shape_str += shape[d] < 0 ? "?" : to_string(shape[d]);
                 }
                 logger->debug("  input  [{}] shape={}", name.get(), shape_str);
+                TensorElementType elem_type = DATA_TYPE_UNDEFINED;   // unsupported: every request is rejected
+                try { elem_type = map_to_tensors_struct_type(info.GetElementType()); } catch (...) {}
+                ms->inputs.push_back({name.get(), elem_type, shape});
             }
             for (size_t j = 0; j < ms->output_names.size(); ++j) {
                 logger->debug("Model {}: output[{}] ({}) fetching type/shape info", i, j, ms->output_names[j]);
@@ -404,20 +462,88 @@ extern "C" RuntimeStatus runtime_load_models(int num_models, const ModelConfig *
     }
 }
 
+// Check a request against the model's inputs. Returns SUCCESS or the status
+// to hand back to the caller (who keeps ownership of the tensors).
+static RuntimeStatus validate_input(const ModelState &ms, const Tensors *in, string &why)
+{
+    if (in->num_tensors < 0 || (in->num_tensors > 0 && !in->tensors)) {
+        why = "invalid tensor list";
+        return RUNTIME_STATUS_INVALID_TENSOR;
+    }
+    if ((size_t)in->num_tensors != ms.inputs.size()) {
+        why = "expected " + to_string(ms.inputs.size()) + " input tensor(s), got " + to_string(in->num_tensors);
+        return RUNTIME_STATUS_INVALID_TENSOR;
+    }
+    set<string> seen;
+    for (int i = 0; i < in->num_tensors; ++i) {
+        const TensorDescriptor &td = in->tensors[i];
+        if (!td.name) { why = "tensor " + to_string(i) + " has no name"; return RUNTIME_STATUS_INVALID_TENSOR; }
+        const InputSpec *spec = nullptr;
+        for (auto &candidate : ms.inputs)
+            if (candidate.name == td.name) spec = &candidate;
+        if (!spec || !seen.insert(td.name).second) {
+            why = string("unknown or repeated input '") + td.name + "'";
+            return RUNTIME_STATUS_INVALID_TENSOR;
+        }
+        if (td.data_type != spec->type) {
+            why = "input '" + spec->name + "': wrong data type";
+            return RUNTIME_STATUS_TENSOR_TYPE_MISMATCH;
+        }
+        if (td.rank < 0 || (size_t)td.rank != spec->shape.size() || (td.rank > 0 && !td.shape)) {
+            why = "input '" + spec->name + "': wrong rank";
+            return RUNTIME_STATUS_TENSOR_SHAPE_MISMATCH;
+        }
+        size_t elements = 1;
+        for (int d = 0; d < td.rank; ++d) {
+            int64_t want = spec->shape[d];
+            if (td.shape[d] <= 0 || (want > 0 && td.shape[d] != want)) {
+                why = "input '" + spec->name + "': wrong shape";
+                return RUNTIME_STATUS_TENSOR_SHAPE_MISMATCH;
+            }
+            if (elements > SIZE_MAX / (size_t)td.shape[d]) {
+                why = "input '" + spec->name + "': shape too large";
+                return RUNTIME_STATUS_TENSOR_SHAPE_MISMATCH;
+            }
+            elements *= (size_t)td.shape[d];
+        }
+        size_t elem_size = (size_t)get_element_byte_size(td.data_type);
+        if (!td.data || elem_size == 0 || elements > SIZE_MAX / elem_size || td.data_size < elements * elem_size) {
+            why = "input '" + spec->name + "': missing or too small data buffer";
+            return RUNTIME_STATUS_INVALID_TENSOR;
+        }
+    }
+    return RUNTIME_STATUS_SUCCESS;
+}
+
 extern "C" RuntimeStatus runtime_enqueue_input(int model_id, Tensors *input_tensors)
 {
     if (!initialized) return RUNTIME_STATUS_NOT_INITIALIZED;
-    if (model_id < 0 || (size_t)model_id >= model_states.size()) return RUNTIME_STATUS_INVALID_MODEL_ID;
     if (!input_tensors) return RUNTIME_STATUS_INVALID_ARGUMENT;
 
-    logger->debug("runtime_enqueue_input: model_id={} num_tensors={} id={}",
-                  model_id, input_tensors->num_tensors, input_tensors->id);
+    // Never wait on a model (re)load: tell the caller instead.
+    shared_lock<shared_mutex> models_lock(models_mutex, try_to_lock);
+    if (!models_lock.owns_lock()) {
+        set_error("Models are being (re)loaded");
+        return RUNTIME_STATUS_MODEL_NOT_LOADED;
+    }
+    if (model_id < 0 || (size_t)model_id >= model_states.size()) return RUNTIME_STATUS_INVALID_MODEL_ID;
+
     try {
-        if (!model_states[model_id]->input_queue.try_enqueue(input_tensors)) {
-            set_error("Failed to enqueue input tensors");
+        ModelState &ms = *model_states[model_id];
+        string why;
+        RuntimeStatus rc = validate_input(ms, input_tensors, why);
+        if (rc != RUNTIME_STATUS_SUCCESS) {
+            set_error("Rejected input: " + why);
+            return rc;
+        }
+        logger->debug("runtime_enqueue_input: model_id={} num_tensors={} id={}",
+                      model_id, input_tensors->num_tensors, input_tensors->id);
+        requests_in_flight++;
+        if (!ms.input_queue.try_push(input_tensors)) {
+            requests_in_flight--;
+            set_error("Input queue full: outputs are not being retrieved fast enough");
             return RUNTIME_STATUS_ERROR;
         }
-        logger->debug("runtime_enqueue_input: model_id={} enqueued successfully", model_id);
         return RUNTIME_STATUS_SUCCESS;
     } catch (...) {
         set_error("runtime_enqueue_input failed: " + current_exception_message());
@@ -430,38 +556,16 @@ extern "C" RuntimeStatus runtime_retrieve_output(int *model_id, Tensors **output
     if (!initialized) return RUNTIME_STATUS_NOT_INITIALIZED;
     if (!model_id || !output_tensors) return RUNTIME_STATUS_INVALID_ARGUMENT;
 
-    logger->debug("runtime_retrieve_output: timeout_ms={}", timeout_ms);
     try {
         OutputItem item;
-        if (timeout_ms == 0) {
-            if (!output_queue.try_dequeue(item)) {
-                logger->debug("runtime_retrieve_output: no output available (non-blocking)");
-                return RUNTIME_STATUS_NO_OUTPUT_AVAILABLE;
-            }
-            *model_id = item.model_id;
-            *output_tensors = item.tensors;
-            logger->debug("runtime_retrieve_output: got output for model_id={}", item.model_id);
-            return RUNTIME_STATUS_SUCCESS;
-        }
-
-        auto start = chrono::steady_clock::now();
-        while (true) {
-            if (output_queue.try_dequeue(item)) {
-                *model_id = item.model_id;
-                *output_tensors = item.tensors;
-                logger->debug("runtime_retrieve_output: got output for model_id={}", item.model_id);
-                return RUNTIME_STATUS_SUCCESS;
-            }
-            if (timeout_ms > 0) {
-                auto elapsed = chrono::duration_cast<chrono::milliseconds>(
-                    chrono::steady_clock::now() - start).count();
-                if (elapsed >= timeout_ms) {
-                    logger->debug("runtime_retrieve_output: timed out after {} ms", elapsed);
-                    return RUNTIME_STATUS_NO_OUTPUT_AVAILABLE;
-                }
-            }
-            this_thread::sleep_for(chrono::milliseconds(1));
-        }
+        // timeout_ms < 0 blocks; runtime_cleanup wakes it (initialized -> false).
+        auto cleaned_up = [] { return !initialized.load(); };
+        if (!output_queue.pop_wait(item, timeout_ms < 0 ? -1 : timeout_ms, cleaned_up))
+            return initialized ? RUNTIME_STATUS_NO_OUTPUT_AVAILABLE : RUNTIME_STATUS_NOT_INITIALIZED;
+        requests_in_flight--;
+        *model_id = item.model_id;
+        *output_tensors = item.tensors;
+        return RUNTIME_STATUS_SUCCESS;
     } catch (...) {
         set_error("runtime_retrieve_output failed: " + current_exception_message());
         return RUNTIME_STATUS_ERROR;
@@ -471,6 +575,9 @@ extern "C" RuntimeStatus runtime_retrieve_output(int *model_id, Tensors **output
 extern "C" RuntimeStatus runtime_cleanup(void)
 {
     RuntimeStatus status = RUNTIME_STATUS_SUCCESS;
+    // Flip first: new calls are refused and blocked retrieve_output calls wake up.
+    initialized = false;
+    unique_lock<shared_mutex> models_lock(models_mutex);
     if (logger) logger->debug("runtime_cleanup: stopping {} model(s)", model_states.size());
     try {
         stop_and_clear_models();
@@ -489,14 +596,16 @@ extern "C" RuntimeStatus runtime_cleanup(void)
     if (logger) logger->debug("runtime_cleanup: releasing ORT state");
     session_options.reset();
     env.reset();
-    initialized = false;
     num_threads = 4;
     inter_op_threads = 0;
     gpu_mem_limit = SIZE_MAX;
     perf_mode_val.clear();
     log_level = spdlog::level::info;
     log_file = default_log_file();
-    if (status == RUNTIME_STATUS_SUCCESS) last_error_msg.clear();
+    if (status == RUNTIME_STATUS_SUCCESS) {
+        lock_guard<mutex> l(error_mutex);
+        last_error_msg.clear();
+    }
     if (logger) {
         logger->info("Runtime cleaned up");
         destroy_logger(logger);
@@ -507,7 +616,13 @@ extern "C" RuntimeStatus runtime_cleanup(void)
 
 extern "C" const char *runtime_get_error(void)
 {
-    return last_error_msg.empty() ? nullptr : last_error_msg.c_str();
+    // Copy under the lock into a per-thread buffer: the pointer stays valid
+    // while other threads set errors.
+    static thread_local string copy;
+    lock_guard<mutex> l(error_mutex);
+    if (last_error_msg.empty()) return nullptr;
+    copy = last_error_msg;
+    return copy.c_str();
 }
 
 extern "C" const char *runtime_get_version(void)
@@ -523,9 +638,11 @@ extern "C" const char *runtime_get_name(void)
 extern "C" const char *runtime_get_info(void)
 {
     if (!initialized) return nullptr;
-    static char buf[256];
+    shared_lock<shared_mutex> models_lock(models_mutex, try_to_lock);
+    if (!models_lock.owns_lock()) return nullptr;   // models are being (re)loaded
+    static thread_local char buf[256];
     snprintf(buf, sizeof(buf),
-             "{\"loaded_models\":%zu,\"requests_in_flight\":%zu}",
-             model_states.size(), output_queue.size_approx());
+             "{\"loaded_models\":%zu,\"requests_in_flight\":%d}",
+             model_states.size(), requests_in_flight.load());
     return buf;
 }
