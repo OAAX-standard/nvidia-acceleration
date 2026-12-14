@@ -138,6 +138,12 @@ int main(int argc, char **argv)
     g_loop_model = argc > 2 ? argv[2] : nullptr;
     cout << "=== NVIDIA OAAX v2 Runtime Queue Test ===" << endl;
     ASSERT(start(), "init + load_models failed");
+    {   // Warm-up: on a GPU the first Run (CUDA/cuDNN init, algorithm search) takes seconds,
+        // during which 64 producers legitimately fill the 1024-slot input queue.
+        Tensors *warm = make_input(-1);
+        ASSERT(runtime_enqueue_input(0, warm) == RUNTIME_STATUS_SUCCESS, "warm-up enqueue failed");
+        ASSERT(drain(nullptr, 60000) == 1, "warm-up request was not answered");
+    }
 
     cout << "\n[1] 64 live producer threads: every request accepted and answered once" << endl;
     {
