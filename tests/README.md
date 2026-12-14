@@ -119,3 +119,5 @@ uv run pytest tests/test_yolox.py::TestModelConversion -k ort
 ```
 
 Tests that require a backend not available on the machine are automatically skipped.
+
+`queue_test` (`tests/runtime/queue_test.cpp`) covers the runtime's queues and request validation (AIMP-1584): 64 live and 600 short-lived producer threads, malformed requests rejected at enqueue, backpressure instead of silent loss, a blocked `retrieve_output(-1)` waking on cleanup, and enqueue racing a model reload. Run `./queue_test data/relu_1x4.onnx` (a 72-byte float `x[1,4]` → `y` ReLU model, in `tests/runtime/data/`).
