@@ -86,7 +86,7 @@ if [[ "$url" == *.zip ]]; then
         # No unzip (Windows): only bsdtar reads zip. The runner's PATH can put MSYS GNU tar first, which
         # reads "D:\..." as a remote host ("Cannot connect to D: resolve failed"), so use the system one.
         tar_bin=tar
-        win_tar="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}" 2>/dev/null)/System32/tar.exe"
+        win_tar="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}" 2>/dev/null || true)/System32/tar.exe"
         [ -x "$win_tar" ] && tar_bin="$win_tar"
         "$tar_bin" -xf "$archive" --strip-components=1 -C "$dest"
     fi
