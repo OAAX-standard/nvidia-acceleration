@@ -64,9 +64,18 @@ esac
 dest="${OUTPUT_DIR}/${PLATFORM}/${CUDA_VERSION}"
 marker="${dest}/lib"
 [ "$PLATFORM" = "WINDOWS" ] && marker="${dest}/bin"
+# The Linux runners keep this directory between builds (a symlinked cache). Remember which package it holds, so that
+# changing a pin above replaces the cached files instead of silently shipping the old ones (a 2.0.1 build once kept
+# bundling cuDNN 9 from the cache after the pin moved to 8).
+pin="$(basename "$url")"
+stamp="${dest}/.cudnn-pin"
 if [ -d "$marker" ] && [ -n "$(ls -A "$marker" 2>/dev/null)" ]; then
-    echo "[${PLATFORM}/cuda_${CUDA_VERSION}] cuDNN already present at ${dest} — skipping download"
-    exit 0
+    if [ "$(cat "$stamp" 2>/dev/null)" = "$pin" ]; then
+        echo "[${PLATFORM}/cuda_${CUDA_VERSION}] cuDNN already present at ${dest} (${pin}) — skipping download"
+        exit 0
+    fi
+    echo "[${PLATFORM}/cuda_${CUDA_VERSION}] cached cuDNN at ${dest} is not ${pin} — replacing it"
+    rm -rf "$dest"
 fi
 
 mkdir -p "$dest"
@@ -95,4 +104,5 @@ else
     curl -fsSL "$url" | tar -xJ --strip-components=1 -C "$dest"
 fi
 
+echo "$pin" > "$stamp"
 echo "[${PLATFORM}/cuda_${CUDA_VERSION}] extracted to ${dest}"
