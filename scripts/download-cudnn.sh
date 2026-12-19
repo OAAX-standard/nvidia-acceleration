@@ -4,7 +4,9 @@
 # pinned builds from NVIDIA's public cudnn redist repository — no
 # authentication required. CUDA 12/13 use cuDNN 9.25.0.15; CUDA 11 (X86_64 and
 # WINDOWS only) uses cuDNN 8.9.7.29, the last cuDNN release with a CUDA 11
-# build at all.
+# build at all. Exception: X86_64 CUDA 12 also uses cuDNN 8.9.7.29, because its
+# ORT build links libcudnn.so.8 (a cuDNN 9 bundle fails with "libcudnn.so.8:
+# cannot open shared object file").
 #
 # Usage:
 #   bash download-cudnn.sh <PLATFORM> <cuda_version> [--output <dir>]
@@ -46,7 +48,7 @@ fi
 BASE_URL="https://developer.download.nvidia.com/compute/cudnn/redist/cudnn"
 case "${PLATFORM}:${CUDA_VERSION}" in
     "X86_64:11")       url="${BASE_URL}/linux-x86_64/cudnn-linux-x86_64-8.9.7.29_cuda11-archive.tar.xz" ;;
-    "X86_64:12")       url="${BASE_URL}/linux-x86_64/cudnn-linux-x86_64-9.25.0.15_cuda12-archive.tar.xz" ;;
+    "X86_64:12")       url="${BASE_URL}/linux-x86_64/cudnn-linux-x86_64-8.9.7.29_cuda12-archive.tar.xz" ;;
     "X86_64:13")       url="${BASE_URL}/linux-x86_64/cudnn-linux-x86_64-9.25.0.15_cuda13-archive.tar.xz" ;;
     "AARCH64_SBSA:12") url="${BASE_URL}/linux-sbsa/cudnn-linux-sbsa-9.25.0.15_cuda12-archive.tar.xz" ;;
     "AARCH64_SBSA:13") url="${BASE_URL}/linux-sbsa/cudnn-linux-sbsa-9.25.0.15_cuda13-archive.tar.xz" ;;
@@ -62,9 +64,18 @@ esac
 dest="${OUTPUT_DIR}/${PLATFORM}/${CUDA_VERSION}"
 marker="${dest}/lib"
 [ "$PLATFORM" = "WINDOWS" ] && marker="${dest}/bin"
+# The Linux runners keep this directory between builds (a symlinked cache). Remember which package it holds, so that
+# changing a pin above replaces the cached files instead of silently shipping the old ones (a 2.0.1 build once kept
+# bundling cuDNN 9 from the cache after the pin moved to 8).
+pin="$(basename "$url")"
+stamp="${dest}/.cudnn-pin"
 if [ -d "$marker" ] && [ -n "$(ls -A "$marker" 2>/dev/null)" ]; then
-    echo "[${PLATFORM}/cuda_${CUDA_VERSION}] cuDNN already present at ${dest} — skipping download"
-    exit 0
+    if [ "$(cat "$stamp" 2>/dev/null)" = "$pin" ]; then
+        echo "[${PLATFORM}/cuda_${CUDA_VERSION}] cuDNN already present at ${dest} (${pin}) — skipping download"
+        exit 0
+    fi
+    echo "[${PLATFORM}/cuda_${CUDA_VERSION}] cached cuDNN at ${dest} is not ${pin} — replacing it"
+    rm -rf "$dest"
 fi
 
 mkdir -p "$dest"
@@ -81,12 +92,17 @@ if [[ "$url" == *.zip ]]; then
         cp -a "$extracted_dir"/. "$dest"/
         rm -rf "$tmpdir"
     else
-        # No unzip (e.g. Windows) -- tar there is bsdtar-based and reads zip natively.
-        tar -xf "$archive" --strip-components=1 -C "$dest"
+        # No unzip (Windows): only bsdtar reads zip. The runner's PATH can put MSYS GNU tar first, which
+        # reads "D:\..." as a remote host ("Cannot connect to D: resolve failed"), so use the system one.
+        tar_bin=tar
+        win_tar="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}" 2>/dev/null || true)/System32/tar.exe"
+        [ -x "$win_tar" ] && tar_bin="$win_tar"
+        "$tar_bin" -xf "$archive" --strip-components=1 -C "$dest"
     fi
     rm -f "$archive"
 else
     curl -fsSL "$url" | tar -xJ --strip-components=1 -C "$dest"
 fi
 
+echo "$pin" > "$stamp"
 echo "[${PLATFORM}/cuda_${CUDA_VERSION}] extracted to ${dest}"
