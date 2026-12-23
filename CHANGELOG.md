@@ -4,6 +4,13 @@ All notable changes to this project are documented here. Versions are listed new
 
 ---
 
+## 2.0.2 — unreleased
+
+### Fixed
+- ORT and TensorRT runtimes: outputs dropped (`Failed to enqueue output`) and `runtime_enqueue_input` failing on an almost empty queue. Every thread that used a queue kept its own block of a fixed pool: on aarch64 never released, so a host that reloaded models lost all outputs after some reloads; on any platform more than 32 such threads alive at once exhausted it. Both queues are now mutex-guarded FIFOs, so the limit is only the number of queued items (1,024, as before).
+
+---
+
 ## 2.0.1 — 2026-12-19
 
 ### Fixed

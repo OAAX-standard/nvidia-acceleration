@@ -44,7 +44,7 @@ nvidia-acceleration/
 
 ```
 runtime_enqueue_input() ─► input_queue ─► inference slots ─► output_queue ─► runtime_retrieve_output()
-                          (ConcurrentQueue)  (TRT enqueueV3,    (ConcurrentQueue)
+                          (SharedQueue)      (TRT enqueueV3,    (SharedQueue)    
                                               one CUDA stream per slot)
 ```
 
