@@ -37,6 +37,7 @@ jobs:
         run: bash tests/queue/run.sh
 
   build-runtimes:
+    needs: queue-test
     timeout-minutes: 60
     runs-on: hetzner-runner
     container:
@@ -130,7 +131,7 @@ jobs:
   publish-runtime-windows-x86_64:
     name: Publish the Windows runtime
     timeout-minutes: 60
-    needs: build-runtime-windows-x86_64
+    needs: [queue-test, build-runtime-windows-x86_64]
     runs-on: hetzner-runner
     container:
       image: ubuntu:22.04
