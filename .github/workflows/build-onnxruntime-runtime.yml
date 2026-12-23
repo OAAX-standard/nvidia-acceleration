@@ -19,6 +19,23 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  queue-test:
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # thread-related queue bugs differ between architectures, so the test runs on both
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+        with:
+          fetch-depth: 1
+
+      - name: Queue regression test
+        run: bash tests/queue/run.sh
+
   build-runtimes:
     timeout-minutes: 60
     runs-on: hetzner-runner

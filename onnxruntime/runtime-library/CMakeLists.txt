@@ -252,6 +252,7 @@ endif()
 # Specify public include paths for consumers
 target_include_directories(RuntimeLibrary PUBLIC
         ${INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../common
         ${TOOLS_C_UTILITIES_INCLUDE_DIR}
         ${CONCURRENT_QUEUE_DIR}
         ${ONNX_RUNTIME_DIR}/${CUDA_BIN_FOLDER_NAME}/include

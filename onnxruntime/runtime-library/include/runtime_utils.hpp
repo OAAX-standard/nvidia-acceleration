@@ -5,7 +5,7 @@
 #include <vector>
 #include <onnxruntime_cxx_api.h>
 #include <spdlog/spdlog.h>
-#include "concurrentqueue.h"
+#include "shared_queue.hpp"
 
 using namespace std;
 
@@ -14,7 +14,7 @@ ONNXTensorElementDataType map_to_ort_type(TensorElementType t);
 TensorElementType map_to_tensors_struct_type(ONNXTensorElementDataType type);
 int get_element_byte_size(TensorElementType t);
 void deep_free_tensors(Tensors *t);
-void free_queue(moodycamel::ConcurrentQueue<Tensors *> &queue);
+void free_queue(SharedQueue<Tensors *> &queue);
 shared_ptr<spdlog::logger> initialize_logger(const string &log_file,
                                               int file_level,
                                               int console_level,

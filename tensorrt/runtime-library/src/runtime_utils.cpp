@@ -22,7 +22,7 @@ void deep_free_tensors(Tensors *t)
     free(t);
 }
 
-void free_queue(moodycamel::ConcurrentQueue<Tensors *> &queue)
+void free_queue(SharedQueue<Tensors *> &queue)
 {
     Tensors *t;
     while (queue.try_dequeue(t))

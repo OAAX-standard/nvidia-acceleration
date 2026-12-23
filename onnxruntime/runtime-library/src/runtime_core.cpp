@@ -12,7 +12,7 @@
 #endif
 
 #include <onnxruntime_cxx_api.h>
-#include "concurrentqueue.h"
+#include "shared_queue.hpp"
 #include <spdlog/spdlog.h>
 
 #include "runtime_core.hpp"
@@ -38,7 +38,7 @@ static unique_ptr<Ort::SessionOptions> &session_options = *new unique_ptr<Ort::S
 struct ModelState {
     unique_ptr<Ort::Session> session;
     vector<char *> output_names;
-    moodycamel::ConcurrentQueue<Tensors *> input_queue;
+    SharedQueue<Tensors *> input_queue;
     thread inference_thread;
     atomic<bool> stop{false};
     int model_id;
@@ -47,7 +47,7 @@ struct ModelState {
 struct OutputItem { int model_id; Tensors *tensors; };
 
 static vector<unique_ptr<ModelState>> &model_states = *new vector<unique_ptr<ModelState>>();
-static moodycamel::ConcurrentQueue<OutputItem> &output_queue = *new moodycamel::ConcurrentQueue<OutputItem>();
+static SharedQueue<OutputItem> &output_queue = *new SharedQueue<OutputItem>();
 
 // Config
 static int log_level = spdlog::level::info;
