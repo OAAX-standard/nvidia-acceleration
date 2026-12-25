@@ -227,7 +227,7 @@ static bool resolvable_via_search_path(const char *dll_name)
 // LoadLibrary()s its component DLLs (cudnn_graph64_9.dll, cudnn_engines_*,
 // ...) via the STANDARD search order - host exe dir, System32, PATH - which
 // does not include this runtime's folder when we are hosted by another
-// process (e.g. a mediaserver service). When the components can't be found,
+// process (e.g. a Windows service). When the components can't be found,
 // cuDNN abort()s the entire host process (fail-fast 0xc0000409). Prepending
 // our own directory to the process PATH lets those late loads resolve; the
 // host-side LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR only covers our static import

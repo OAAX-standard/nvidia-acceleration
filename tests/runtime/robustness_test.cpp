@@ -11,7 +11,7 @@
  * The model path is optional but exercises the strongest check ([5]): without
  * it, model_states/output_names stay empty for the whole test and several
  * real bugs (e.g. the get_output_names() ORT-allocator/free() mismatch that
- * crashed mediaserver.exe on Windows) never get touched.
+ * crashed a host process on Windows) never get touched.
  */
 #include <cstring>
 #include <iostream>
@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
         // Runtime is already initialized (empty) from check [4]; load a real
         // model so output_names is actually populated, then cleanup, then
         // re-init and reload WITHOUT unloading the library -- the exact
-        // "destroy and initialize" sequence that crashed mediaserver.exe on
+        // "destroy and initialize" sequence that crashed a host process on
         // Windows via get_output_names() releasing an ORT-allocator-owned
         // string that stop_and_clear_models() then freed with plain free().
         ModelConfig mc{argv[1], nullptr, 0, {0, nullptr, nullptr}};

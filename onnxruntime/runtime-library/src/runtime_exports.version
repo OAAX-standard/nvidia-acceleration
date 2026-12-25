@@ -8,10 +8,9 @@
  * and is the only way to keep GNU_UNIQUE-bound symbols (e.g. ONNX Runtime's
  * DataTypeRegistry singleton guard variable) out of the process-wide unique
  * symbol table - without this, every independently dlopen()'d copy of this
- * library (as the AI Manager plugin's reload path deliberately creates on
- * every runtime reselect/reload) shares that global state, which can corrupt
- * a freshly loaded copy if a previous one is still resident. See
- * shared-library-robustness-rules memory, rule 3 addendum.
+ * library (as a host that reloads the runtime may create) shares that
+ * global state, which can corrupt a freshly loaded copy if a previous one is
+ * still resident.
  */
 OAAX_V2 {
   global:

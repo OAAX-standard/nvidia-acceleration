@@ -158,12 +158,11 @@ if(NOT MSVC)
         # Statically-linked ONNX Runtime/onnx/protobuf/abseil brings thousands of inline/template
         # symbols. With the default (exported) visibility, GCC emits many of these as GNU_UNIQUE,
         # which the dynamic linker deliberately shares across EVERY independently dlopen()'d copy
-        # of this library in a process, bypassing RTLD_LOCAL isolation entirely. The AI Manager
-        # plugin's reload path (nx_ai_manager_plugin/.../nxai_runtime.cpp) hard-links this .so to a
-        # fresh inode and dlopen()s it on every runtime reselect/reload; if a previous instance is
-        # still resident (e.g. not fully unmapped - see rule 3/addendum in
-        # shared-library-robustness-rules), the new instance's GNU_UNIQUE ORT internals - including
-        # its type registry - collide with the old one's, corrupting the new instance. Hidden
+        # of this library in a process, bypassing RTLD_LOCAL isolation entirely. A host may
+        # reload the runtime by hard-linking this .so to a fresh inode and dlopen()ing it again;
+        # if a previous instance is still resident (e.g. not fully unmapped), the new instance's
+        # GNU_UNIQUE ORT internals - including its type registry - collide with the old one's,
+        # corrupting the new instance. Hidden
         # visibility (+ -fno-gnu-unique) makes every internal symbol private per-DSO-copy; only the
         # OAAX v2 API (marked EXPOSE_FUNCTION in runtime_core.hpp) stays exported.
         set(CMAKE_BUILD_FLAGS "${CMAKE_BUILD_FLAGS} -fvisibility=hidden -fno-gnu-unique")

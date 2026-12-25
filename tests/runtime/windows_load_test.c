@@ -318,7 +318,7 @@ int main(int argc, char **argv) {
      * System32, PATH — this tool's SetDllDirectory also counts, but a real
      * host's LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR does NOT). If the components
      * can't be found, cuDNN abort()s the whole host process (fail-fast
-     * 0xc0000409 in cudnn64_9.dll — seen with mediaserver.exe 2026-08-11). */
+     * 0xc0000409 in cudnn64_9.dll — seen in a Windows service host). */
     printf("\n[3b2] Checking cuDNN 9 component resolvability (missing => cuDNN abort()s the host)\n");
     {
         char found[MAX_PATH];
