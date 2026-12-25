@@ -25,7 +25,7 @@ All notable changes to this project are documented here. Versions are listed new
 ## 2.0.1 — 2026-12-19
 
 ### Fixed
-- ORT runtime: ONNX Runtime logger lowered from WARNING to ERROR. Its default logger writes to stderr (syslog under the Nx Mediaserver) regardless of `log_level`, and `VerifyOutputSizes` warned on almost every frame for models with fewer detections than their declared maximum, filling the disk (AIMP-1596)
+- ORT runtime: ONNX Runtime logger lowered from WARNING to ERROR. Its default logger writes to stderr (syslog when the host is a service) regardless of `log_level`, and `VerifyOutputSizes` warned on almost every frame for models with fewer detections than their declared maximum, filling the disk
 - ORT Linux x86_64 CUDA 12 package bundles cuDNN 8.9.7.29 instead of cuDNN 9: its ONNX Runtime links `libcudnn.so.8`, so the runtime failed to start with `libcudnn.so.8: cannot open shared object file`. The 2.0.0 package on the bucket was replaced in place on 2026-11-10 (sha256 changed)
 - CI: the cuDNN download remembers which package the cache holds (`.cudnn-pin`) and replaces a cached one that is not the pinned package. The Linux runners keep `.deps/cudnn` between builds, so without this the first CUDA 12 build of this fix still bundled the cached cuDNN 9.25.
 - CI: the Windows cuDNN extraction uses the system bsdtar (GNU tar from the runner's PATH failed with "Cannot connect to D: resolve failed"), so the Windows ORT runtime builds again.

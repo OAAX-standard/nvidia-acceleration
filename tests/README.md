@@ -100,7 +100,7 @@ header for details.
 Always pass a model path to `robustness_test` (Linux: built by `tests/runtime/build-tests.sh`): without one, `model_states`/`output_names`
 stay empty for the whole run and its strongest check (load → cleanup → re-init → reload,
 covering the `get_output_names()` ORT-allocator/`free()` mismatch that crashed
-`mediaserver.exe`) never actually executes.
+the host process) never actually executes.
 
 ---
 
