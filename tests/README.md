@@ -100,7 +100,7 @@ header for details.
 Always pass a model path to `robustness_test` (Linux: built by `tests/runtime/build-tests.sh`): without one, `model_states`/`output_names`
 stay empty for the whole run and its strongest check (load → cleanup → re-init → reload,
 covering the `get_output_names()` ORT-allocator/`free()` mismatch that crashed
-`mediaserver.exe`) never actually executes.
+the host process) never actually executes.
 
 ---
 
@@ -119,3 +119,5 @@ uv run pytest tests/test_yolox.py::TestModelConversion -k ort
 ```
 
 Tests that require a backend not available on the machine are automatically skipped.
+
+`request_test` (`tests/runtime/request_test.cpp`, ORT runtime, needs a GPU) covers requests that do not match the model, `requests_in_flight`, a blocked `retrieve_output(-1)` waking on cleanup and enqueue racing a model reload: `./request_test data/relu_1x4.onnx`.

@@ -4,6 +4,17 @@ All notable changes to this project are documented here. Versions are listed new
 
 ---
 
+## Unreleased
+
+### Fixed
+- ORT runtime: `runtime_enqueue_input` refuses a request that does not match the model (tensor count, name, data type, rank, shape, `data_size`, null pointers) with `INVALID_TENSOR` / `TENSOR_SHAPE_MISMATCH` / `TENSOR_TYPE_MISMATCH`. Before, it was accepted and then lost, or it crashed the host. This includes a value for an input the model already has an initializer for, which was passed on to ONNX Runtime before
+- ORT runtime: `requests_in_flight` counts requests accepted and not yet retrieved, not only the results waiting to be retrieved
+- ORT runtime: a blocked `runtime_retrieve_output(-1)` returns `NOT_INITIALIZED` when `runtime_cleanup` runs
+- ORT runtime: `runtime_enqueue_input` no longer races `runtime_load_models` (use-after-free); it returns `MODEL_NOT_LOADED` while models load
+- ORT runtime: data race on the error message between threads; memory leak when an output cannot be converted
+
+---
+
 ## 2.0.2 — unreleased
 
 ### Fixed
@@ -14,7 +25,7 @@ All notable changes to this project are documented here. Versions are listed new
 ## 2.0.1 — 2026-12-19
 
 ### Fixed
-- ORT runtime: ONNX Runtime logger lowered from WARNING to ERROR. Its default logger writes to stderr (syslog under the Nx Mediaserver) regardless of `log_level`, and `VerifyOutputSizes` warned on almost every frame for models with fewer detections than their declared maximum, filling the disk (AIMP-1596)
+- ORT runtime: ONNX Runtime logger lowered from WARNING to ERROR. Its default logger writes to stderr (syslog when the host is a service) regardless of `log_level`, and `VerifyOutputSizes` warned on almost every frame for models with fewer detections than their declared maximum, filling the disk
 - ORT Linux x86_64 CUDA 12 package bundles cuDNN 8.9.7.29 instead of cuDNN 9: its ONNX Runtime links `libcudnn.so.8`, so the runtime failed to start with `libcudnn.so.8: cannot open shared object file`. The 2.0.0 package on the bucket was replaced in place on 2026-11-10 (sha256 changed)
 - CI: the cuDNN download remembers which package the cache holds (`.cudnn-pin`) and replaces a cached one that is not the pinned package. The Linux runners keep `.deps/cudnn` between builds, so without this the first CUDA 12 build of this fix still bundled the cached cuDNN 9.25.
 - CI: the Windows cuDNN extraction uses the system bsdtar (GNU tar from the runner's PATH failed with "Cannot connect to D: resolve failed"), so the Windows ORT runtime builds again.
