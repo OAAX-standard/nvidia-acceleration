@@ -11,7 +11,7 @@
 
 #include <NvInfer.h>
 #include <cuda_runtime.h>
-#include "concurrentqueue.h"
+#include "shared_queue.hpp"
 #include <spdlog/spdlog.h>
 
 #include "runtime_core.hpp"
@@ -53,7 +53,7 @@ struct ModelState {
     vector<InferSlot> slots;
     vector<thread> worker_threads;
     atomic<bool> stop{false};
-    moodycamel::ConcurrentQueue<Tensors *> input_queue;
+    SharedQueue<Tensors *> input_queue;
 };
 
 static bool initialized = false;
@@ -67,7 +67,7 @@ struct OutputItem { int model_id; Tensors *tensors; };
 
 static nvinfer1::IRuntime *trt_runtime = nullptr;
 static vector<unique_ptr<ModelState>> model_states;
-static moodycamel::ConcurrentQueue<OutputItem> output_queue;
+static SharedQueue<OutputItem> output_queue;
 
 shared_ptr<spdlog::logger> logger;
 

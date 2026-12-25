@@ -169,6 +169,7 @@ endif()
 # === Include Directories ===
 target_include_directories(RuntimeLibrary PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../common
     ${TRT_INCLUDE_DIR}
     ${CUDA_INCLUDE_DIR}
     ${concurrentqueue_SOURCE_DIR})

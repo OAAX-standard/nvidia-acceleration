@@ -120,4 +120,4 @@ uv run pytest tests/test_yolox.py::TestModelConversion -k ort
 
 Tests that require a backend not available on the machine are automatically skipped.
 
-`queue_test` (`tests/runtime/queue_test.cpp`) covers the runtime's queues and request validation: 64 live and 600 short-lived producer threads, malformed requests rejected at enqueue, dropping old results instead of blocking, a blocked `retrieve_output(-1)` waking on cleanup, enqueue racing a model reload, and (with a second model argument) a never-finishing request not wedging reload/cleanup. Run `./queue_test data/relu_1x4.onnx [data/loop_x.onnx]` (a 72-byte float `x[1,4]` → `y` ReLU model, in `tests/runtime/data/`).
+`request_test` (`tests/runtime/request_test.cpp`, ORT runtime, needs a GPU) covers requests that do not match the model, `requests_in_flight`, a blocked `retrieve_output(-1)` waking on cleanup and enqueue racing a model reload: `./request_test data/relu_1x4.onnx`.

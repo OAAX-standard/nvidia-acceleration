@@ -7,16 +7,28 @@ All notable changes to this project are documented here. Versions are listed new
 ## Unreleased
 
 ### Fixed
-- ORT runtime: input and output queues are now bounded mutex queues instead of `moodycamel::ConcurrentQueue::try_enqueue`. That queue cannot allocate and pins one 32-slot block per producer thread; on aarch64 the pinned blocks of dead threads are never recycled, so after about 32 distinct producer threads every `runtime_enqueue_input` failed for good ("Failed to enqueue input tensors", zero throughput, idle GPU)
-- ORT runtime: `runtime_enqueue_input` validates the request (tensor count, name, data type, rank, shape, buffer size) against the model's inputs and rejects a bad one with `INVALID_TENSOR` / `TENSOR_SHAPE_MISMATCH` / `TENSOR_TYPE_MISMATCH`. Before, a bad request was accepted and lost, and null `shape` / `data` / `tensors` crashed the host
-- ORT runtime: nothing blocks on a slow or absent consumer. When the output queue is full the oldest result is dropped (a warning is logged) instead of stalling the model's inference thread, so one model's backlog cannot starve another; a full input queue makes `runtime_enqueue_input` return an error that stays the caller's
-- ORT runtime: one request that never finishes (a bad input, a hung kernel) can no longer hang `runtime_cleanup` / `runtime_load_models` and, with them, every model: stop sets ORT's terminate flag, waits up to 5 s, then abandons the stuck thread and keeps its session alive. While an abandoned inference still runs, `runtime_load_models` returns an error at once instead of blocking behind the busy device (in one test a 40 s GPU job delayed the next session creation by about 45 s). Known limit: exiting the host process while an abandoned inference is still executing on the GPU can crash at exit, because CUDA/ORT are torn down under the running thread
-- ORT runtime: `requests_in_flight` in `runtime_get_info` counts accepted and not yet retrieved requests; a blocked `runtime_retrieve_output(-1)` wakes on `runtime_cleanup`; `runtime_enqueue_input` no longer races `runtime_load_models` (use-after-free) and returns `MODEL_NOT_LOADED` while models reload; `runtime_get_error` no longer races on the error string; an output with an unmappable type no longer leaks
+- ORT runtime: `runtime_enqueue_input` refuses a request that does not match the model (tensor count, name, data type, rank, shape, `data_size`, null pointers) with `INVALID_TENSOR` / `TENSOR_SHAPE_MISMATCH` / `TENSOR_TYPE_MISMATCH`. Before, it was accepted and then lost, or it crashed the host. This includes a value for an input the model already has an initializer for, which was passed on to ONNX Runtime before
+- ORT runtime: `requests_in_flight` counts requests accepted and not yet retrieved, not only the results waiting to be retrieved
+- ORT runtime: a blocked `runtime_retrieve_output(-1)` returns `NOT_INITIALIZED` when `runtime_cleanup` runs
+- ORT runtime: `runtime_enqueue_input` no longer races `runtime_load_models` (use-after-free); it returns `MODEL_NOT_LOADED` while models load
+- ORT runtime: data race on the error message between threads; memory leak when an output cannot be converted
 
-## 2.0.1 — 2026-11-22
+---
+
+## 2.0.2 — unreleased
+
+### Fixed
+- ORT and TensorRT runtimes: outputs dropped (`Failed to enqueue output`) and `runtime_enqueue_input` failing on an almost empty queue. Every thread that used a queue kept its own block of a fixed pool: on aarch64 never released, so a host that reloaded models lost all outputs after some reloads; on any platform more than 32 such threads alive at once exhausted it. Both queues are now mutex-guarded FIFOs, so the limit is only the number of queued items (1,024, as before).
+
+---
+
+## 2.0.1 — 2026-12-19
 
 ### Fixed
 - ORT runtime: ONNX Runtime logger lowered from WARNING to ERROR. Its default logger writes to stderr (syslog under the Nx Mediaserver) regardless of `log_level`, and `VerifyOutputSizes` warned on almost every frame for models with fewer detections than their declared maximum, filling the disk (AIMP-1596)
+- ORT Linux x86_64 CUDA 12 package bundles cuDNN 8.9.7.29 instead of cuDNN 9: its ONNX Runtime links `libcudnn.so.8`, so the runtime failed to start with `libcudnn.so.8: cannot open shared object file`. The 2.0.0 package on the bucket was replaced in place on 2026-11-10 (sha256 changed)
+- CI: the cuDNN download remembers which package the cache holds (`.cudnn-pin`) and replaces a cached one that is not the pinned package. The Linux runners keep `.deps/cudnn` between builds, so without this the first CUDA 12 build of this fix still bundled the cached cuDNN 9.25.
+- CI: the Windows cuDNN extraction uses the system bsdtar (GNU tar from the runner's PATH failed with "Cannot connect to D: resolve failed"), so the Windows ORT runtime builds again.
 
 ## 2.0.0 — 2026-10-30
 

@@ -9,6 +9,7 @@ set(SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set(INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(DEPS_DIR ${CMAKE_CURRENT_LIST_DIR}/deps)
 set(SPDLOG_DIR ${DEPS_DIR}/spdlog)
+set(CONCURRENT_QUEUE_DIR ${DEPS_DIR}/concurrentqueue)
 set(TOOLS_C_UTILITIES_DIR ${DEPS_DIR}/tools/c-utilities)
 set(TOOLS_C_UTILITIES_INCLUDE_DIR ${DEPS_DIR}/tools/c-utilities/include)
 set(CPUINFO_DIR "${DEPS_DIR}/cpuinfo")
@@ -251,7 +252,9 @@ endif()
 # Specify public include paths for consumers
 target_include_directories(RuntimeLibrary PUBLIC
         ${INCLUDE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../common
         ${TOOLS_C_UTILITIES_INCLUDE_DIR}
+        ${CONCURRENT_QUEUE_DIR}
         ${ONNX_RUNTIME_DIR}/${CUDA_BIN_FOLDER_NAME}/include
         ${ONNX_RUNTIME_DIR}/${CUDA_BIN_FOLDER_NAME}/include/onnxruntime/core/session
 )

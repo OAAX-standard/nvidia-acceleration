@@ -37,6 +37,13 @@ void deep_free_tensors(Tensors *t)
     free(t);
 }
 
+void free_queue(SharedQueue<Tensors *> &queue)
+{
+    Tensors *t;
+    while (queue.try_dequeue(t))
+        deep_free_tensors(t);
+}
+
 vector<char *> get_output_names(Ort::Session &session)
 {
     Ort::AllocatorWithDefaultOptions allocator;
